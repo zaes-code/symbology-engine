@@ -92,6 +92,25 @@ export interface Paint {
 export interface PaintContext {
     /** Projected meters per CSS pixel. */
     resolution: number;
+    /**
+     * How far the view turns the map on the screen, in radians counter-clockwise (a north arrow drawn
+     * on the map points this far left of up). Marks that must read upright on the screen (text along a
+     * line) use it; nothing else needs it. Absent: 0, a north-up view.
+     */
+    rotation?: number;
+    /**
+     * The part of the map the renderer shows, in EPSG:3857 meters, when it knows: a painter may leave
+     * out marks wholly outside it (screen-sized decoration far off screen). Absent: paint everything.
+     * A renderer that passes one repaints when its view leaves it.
+     */
+    extent?: readonly [number, number, number, number];
+    /**
+     * A point symbol's underlay, painted while the symbol itself is drawn away from its location (up a
+     * leader line, or at its altitude on a globe): the underlay lies on the ground, where the symbol's
+     * frame is not, so marks that start at the frame start at the location instead, where the leader or
+     * drop line meets the ground. Absent: the symbol is drawn on its location.
+     */
+    lifted?: boolean;
 }
 
 /** How many paint bands a renderer draws: line work, marks on it, and marks on those. */

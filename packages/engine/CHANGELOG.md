@@ -14,12 +14,60 @@ the npm publish dates — when a version actually became installable.
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-12-03
+
 ### Changed
 
+- **Dash runs are cut in one pass** along the line: 0.77 s down to 0.1 s for a 2,000-point line in 72,000 dashes.
+- **Parsed glyph paths are cached up to 2,000**, the least recently used dropped first.
+- **OpenLayers works out a point's look key once per change**, not on every frame.
 - **The npm page links to the source and the issue tracker** (`repository`, `homepage`, `bugs`).
 - **Moving point symbols on MapLibre costs less.** A symbol that only moved is sent to MapLibre as its new
   position alone (`updateData` with no properties), keeps its place in the stacking order, and leaves the count of
   images in use alone: with 30,000 symbols moving, each update's repaint takes well under half the time.
+
+### Added
+
+- **`PaintContext.lifted`**: a point symbol's underlay painted while the symbol is drawn off the ground (up a
+  leader line, or at its altitude on a globe), so marks tied to its frame start at its location. The MapLibre
+  renderer passes it with leader lines on.
+- **`ViewAdapter.pointOffsetPx(feature)`**: where a host draws one point symbol from its location's pixel (a globe
+  draws a track at its altitude), for an editor to pick and drag it there.
+- **A point keeps its height**: a collection stores a Point's third coordinate (`savedPoints`), and
+  `geometryForKind` keeps it; lines and areas still keep none.
+- **`PaintContext.rotation`** (and `StyleContext.rotation`): how far the view turns the map. Both renderers pass
+  it, and marks set `upright` read upright on the screen of a turned view; `uprightAngle` takes it too. MapLibre
+  repaints the marks once a turn ends.
+- **`paintsToGeoJSON`** writes a stroke's cap and join and a label's halo width, font, weight, style and outline.
+- **`PaintContext.extent`**: the part of the map a renderer shows, in EPSG:3857 meters. The OpenLayers
+  renderer passes the frame's (plus its render buffer), the MapLibre renderer the view and a screen around
+  it, repainting when a pan leaves that. `visibleSpans`, `visibleSlots`, `inSpans` and `VIEW_MARGIN_PX`
+  let a family's painter lay its decoration only near the view; `paintLineStyle` and `paintAreaStyle` do
+  (`StyleContext.extent`). A 2,000 km decorated line at street zoom was hundreds of thousands of marks a
+  paint, and is now a few hundred. Marks stand where they would on the whole path, so nothing moves on a pan.
+
+### Fixed
+
+- **An area whose points all coincide no longer stops a layer drawing.** `load` skips such an area, and a line
+  whose points coincide ("has degenerate geometry"); painting one draws nothing instead of throwing, which on
+  MapLibre stopped every graphic updating.
+- **`setPoints` refuses a point that is not a number** (a pointer over the sky in a 3D view).
+- **Dotted lines** (dashes of no length) draw their dots on MapLibre, as on OpenLayers.
+- **OpenLayers point images turn with a rotated view**, as MapLibre's do, and are redrawn when the device
+  pixel ratio changes (a browser zoom, another screen) instead of showing at the wrong size.
+- **MapLibre draws text in the overlay's `under` part.**
+- **A boxed label's image is the size OpenLayers draws it** (it was 8 px wider).
+- **A glyph part both filled and dashed keeps its dash.**
+- **A wavelength or a dot or pattern spacing of 0 no longer hangs the page.**
+- **`paintsToGeoJSON` keeps a shape across ±180° whole**, moved into [-180, 180) as one, and folds a point.
+- **Large paints no longer overflow the stack.** Spreading a long list into a call (`push(...marks)`,
+  `Math.min(...xs)`) threw `RangeError` past about 100,000 items: a large area's outline glyphs at street
+  zoom, a ring of a few hundred thousand points. Affected the line and area styles, `boundsOf`, the MapLibre
+  renderer's marks, the editor's draft overlay, and the KML and Cesium extents.
+- **A pattern or dot grid keeps its spacing when zoomed in.** Capped at 400 marks over the whole area, it
+  spread out at a close zoom; with a view it is laid over the part in view, anchored at the area's corner.
+- **A file with a latitude past ±90° is refused** ("has invalid coordinates") instead of being stored and
+  quietly clamped by the projection.
 
 ## [0.7.0] — 2026-11-23
 

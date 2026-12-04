@@ -37,7 +37,8 @@ export function geometryForKind(kind: GeometryKind, points: readonly Position[])
     // Kept continuous across the antimeridian, the first point in [-180, 180): a line drawn from
     // 179° to -179° is saved as 179° to 181°, two degrees long, not 358° (mercator.ts).
     const drawn = continuousLonLat(points);
-    if (kind === 'point') return {type: 'Point', coordinates: drawn[0] ?? [0, 0]};
+    // A point keeps its height (GeoJSON's third coordinate: a track's altitude or depth, in meters).
+    if (kind === 'point') return {type: 'Point', coordinates: drawn[0] ? withHeight(drawn[0], points[0]) : [0, 0]};
     if (kind === 'line') return {type: 'LineString', coordinates: drawn};
     const ring = copy(drawn);
     if (ring.length > 0) ring.push([ring[0][0], ring[0][1]]);
@@ -50,6 +51,22 @@ export function geometryForKind(kind: GeometryKind, points: readonly Position[])
  * from elsewhere folds longitudes into ±180 (179° then -179°), and every measure and paint reads
  * these. A graphic that does not cross is unchanged.
  */
+/**
+ * {@link drawnPoints}, with a point's height kept: what a collection stores. Lines and areas are drawn on
+ * the ground and keep none.
+ */
+export function savedPoints(feature: Feature<Point | LineString | Polygon>): Position[] {
+    const drawn = drawnPoints(feature);
+    const g = feature.geometry;
+    return g.type === 'Point' && drawn[0] ? [withHeight(drawn[0], g.coordinates)] : drawn;
+}
+
+/** A lon/lat with the height of `from` when it has a finite one. */
+function withHeight(lonLat: [number, number], from: Position | undefined): Position {
+    const z = from?.[2];
+    return typeof z === 'number' && Number.isFinite(z) ? [lonLat[0], lonLat[1], z] : lonLat;
+}
+
 export function drawnPoints(feature: Feature<Point | LineString | Polygon>): [number, number][] {
     const g = feature.geometry;
     if (g.type === 'Point') return continuousLonLat([g.coordinates]);

@@ -14,8 +14,10 @@
 
 import {boundsOf, displacedPath, estimateTextHeight, estimateTextWidth, evenSlots, labelAnchorInRing, offset, outwardSide, pointInRing, type PathWalker} from './decorations.js';
 import {GLYPH_PX, glyphStamp, paintGlyph, resolveGlyphColor, type GlyphColor, type GlyphColors, type GlyphDef} from './glyph.js';
-import type {ProjectedPosition as P} from './mercator.js';
+import {WORLD_WIDTH, type ProjectedPosition as P} from './mercator.js';
 import type {Paint} from './paint.js';
+import {minMax, pushAll} from './arrays.js';
+import {visibleSlots, visibleSpans, VIEW_MARGIN_PX, type ViewExtent} from './view.js';
 
 /** A mark repeated along, or placed on, a line. */
 export type LineDecoration<C extends string = string> =
@@ -109,6 +111,10 @@ export interface StyleContext {
     lineWidth: number;
     /** The family's label style, for an area's centered text. */
     label: {size: number; halo: string};
+    /** {@link PaintContext.rotation}, passed on: how far the view turns the map. Default 0. */
+    rotation?: number;
+    /** The view, from the paint context: decoration far outside it is left out. Absent: all of it. */
+    extent?: ViewExtent;
 }
 
 /** What a family decided about one area, beyond its style. */
@@ -165,22 +171,41 @@ export function paintLineStyle<C extends string>(style: LineStyleDef<C>, ctx: St
         if (slots.count > 0) dash = dash.map((v) => (v * slots.spacing) / (period * res));
     }
 
-    let path = w.slice(0, w.length);
+    // Decoration far off screen is left out; the line itself is the drawn points, whatever the zoom.
+    const spans = visibleSpans(w, ctx.extent, VIEW_MARGIN_PX * res);
+    let paths: P[][] = [w.slice(0, w.length)];
     if (zig) {
-        // A zigzag along the line, its teeth screen-sized.
+        // A zigzag along the line, its teeth screen-sized, in the stretches on screen.
         const half = (zig.wavelengthPx / 2) * res;
         const slots = evenSlots(w.length, half);
-        path = [];
-        for (let i = 0; i <= slots.count; i++) {
-            const {point, dir} = w.at(i * slots.spacing);
-            const swing = zig.centered ? (i % 2 ? 0.5 : -0.5) : i % 2 ? 1 : 0;
-            path.push(offset(point, dir, 0, swing * zig.amplitudePx * res));
+        paths = [];
+        for (const [lo, hi] of visibleSlots(spans, slots.count + 1, slots.spacing, 0, half)) {
+            const run: P[] = [];
+            for (let i = lo; i <= hi; i++) {
+                const {point, dir} = w.at(i * slots.spacing);
+                const swing = zig.centered ? (i % 2 ? 0.5 : -0.5) : i % 2 ? 1 : 0;
+                run.push(offset(point, dir, 0, swing * zig.amplitudePx * res));
+            }
+            paths.push(run);
         }
     }
     if (wave) {
         const lambda = wave.wavelengthPx * res;
         const amp = wave.amplitudePx * res;
-        path = displacedPath(w, 0, w.length, lambda / 12, (s) => amp * Math.sin((2 * Math.PI * s) / lambda));
+        const f = (s: number) => amp * Math.sin((2 * Math.PI * s) / lambda);
+        // A stretch on screen starts and ends on the whole wave's own samples, so it is that wave.
+        const n = Math.max(1, Math.ceil(w.length / (lambda / 12)));
+        const step = w.length / n;
+        // A wavelength of 0 would sample without end: the plain line.
+        paths = !(lambda > 0)
+            ? [w.slice(0, w.length)]
+            : spans
+            ? spans.map(([a, b]) => {
+                  const i0 = Math.max(0, Math.floor(a / step));
+                  const i1 = Math.min(n, Math.ceil(b / step));
+                  return displacedPath(w, i0 * step, i1 * step, step * (1 + 1e-9), f);
+              })
+            : [displacedPath(w, 0, w.length, lambda / 12, f)];
     }
     const stroke = (coords: P[], dash?: readonly number[]): Paint => ({
         role: 'line',
@@ -192,7 +217,7 @@ export function paintLineStyle<C extends string>(style: LineStyleDef<C>, ctx: St
     const caseColor = style.casing ? (css(style.casing.color, ctx) ?? main) : undefined;
     const markColor = caseColor ?? color;
     if (style.casing && caseColor) {
-        paints.push({role: 'decoration', geometry: {type: 'LineString', coordinates: path}, stroke: {color: caseColor, widthPx: style.casing.widthPx}});
+        for (const path of paths) paints.push({role: 'decoration', geometry: {type: 'LineString', coordinates: path}, stroke: {color: caseColor, widthPx: style.casing.widthPx}});
     }
     if (style.hideLine) {
         // A chain of marks with no line of its own.
@@ -200,14 +225,14 @@ export function paintLineStyle<C extends string>(style: LineStyleDef<C>, ctx: St
         const at = w.length * (split.split ?? 0.5);
         paints.push(stroke(w.slice(0, at)), stroke(w.slice(at, w.length), dash ?? [8, 6]));
     } else {
-        paints.push(stroke(path, dash));
+        for (const path of paths) if (path.length >= 2) paints.push(stroke(path, dash));
     }
 
     for (const deco of style.decorations ?? []) {
-        if (deco.kind === 'glyph') paints.push(...glyphsAlong(deco.glyph, deco.spacingPx, deco.at ?? 'repeat', ctx, deco.upright, deco.insetPx));
+        if (deco.kind === 'glyph') pushAll(paints, glyphsAlong(deco.glyph, deco.spacingPx, deco.at ?? 'repeat', ctx, deco.upright, deco.insetPx));
         else if (deco.kind === 'ticks') {
             const slots = evenSlots(w.length, deco.spacingPx * res);
-            for (let i = 0; i < slots.count; i++) {
+            for (const [lo, hi] of visibleSlots(spans, slots.count, slots.spacing)) for (let i = lo; i <= hi; i++) {
                 const {point, dir} = w.at((i + 0.5) * slots.spacing);
                 const len = deco.lengthPx * res;
                 const a = deco.side === 0 ? offset(point, dir, 0, -len / 2) : point;
@@ -248,13 +273,15 @@ export function glyphsAlong<C extends string>(glyph: GlyphDef<C>, spacingPx: num
     else if (at === 'both-ends') positions.push(inset, w.length - inset);
     else {
         const slots = evenSlots(w.length, spacingPx * res);
-        for (let i = 0; i < slots.count; i++) positions.push((i + 0.5) * slots.spacing);
+        const spans = visibleSpans(w, ctx.extent, VIEW_MARGIN_PX * res);
+        for (const [lo, hi] of visibleSlots(spans, slots.count, slots.spacing)) for (let i = lo; i <= hi; i++) positions.push((i + 0.5) * slots.spacing);
     }
     const out: Paint[] = [];
     for (const d of positions) {
         const {point, dir} = w.at(d);
         let rotation = Math.atan2(dir[1], dir[0]);
-        if (upright && dir[0] < 0) rotation += Math.PI;
+        // Leftward on the screen, not on the map: a turned view turns the line with it.
+        if (upright && Math.cos(rotation + (ctx.rotation ?? 0)) < 0) rotation += Math.PI;
         out.push(...paintGlyph(glyph, {at: point, resolution: res, main: ctx.main, rotation, colors: ctx.colors}));
     }
     return out;
@@ -275,8 +302,7 @@ function hatchLines(ring: readonly P[], angle: number, spacing: number, shift: n
     const nx = -uy;
     const ny = ux;
     const across = ring.map((p) => p[0] * nx + p[1] * ny);
-    const lo = Math.min(...across);
-    const hi = Math.max(...across);
+    const [lo, hi] = minMax(across);
     let s = spacing;
     while ((hi - lo) / s > MAX_HATCH_LINES) s *= 1.5;
     const out: P[][] = [];
@@ -304,6 +330,14 @@ function hatchLines(ring: readonly P[], angle: number, spacing: number, shift: n
 
 /** The most pattern marks one area may carry before its spacing is widened to keep a paint cheap. */
 const MAX_PATTERN_MARKS = 400;
+
+/** A view grown by `m` meters on every side. */
+const grown = (e: ViewExtent | undefined, m: number): ViewExtent | undefined => (e ? [e[0] - m, e[1] - m, e[2] + m, e[3] + m] : undefined);
+
+/** How far to move the view, by whole worlds, to the copy nearest the span x0..x1. */
+function worldShift(view: ViewExtent, x0: number, x1: number): number {
+    return Math.round(((x0 + x1) / 2 - (view[0] + view[2]) / 2) / WORLD_WIDTH) * WORLD_WIDTH;
+}
 
 /**
  * Where the horizontal line at `y` crosses the ring, ascending: the crossings {@link pointInRing}
@@ -345,15 +379,23 @@ function scanlines(ring: readonly P[]): (x: number, y: number) => boolean {
  * Grid points inside a ring, `spacing` apart, offset every other row unless `aligned`. Each row
  * finds where it crosses the ring once, rather than testing every point against every edge.
  */
-function gridInside(ring: readonly P[], spacing: number, aligned = false): P[] {
+function gridInside(ring: readonly P[], spacing: number, aligned = false, view?: ViewExtent): P[] {
+    // A spacing of zero (a style's `spacingPx: 0`) would never step: no marks.
+    if (!(spacing > 0) || !Number.isFinite(spacing)) return [];
     const [x0, y0, x1, y1] = boundsOf(ring as P[]);
+    // The part of the area in view, when the renderer said: the grid stays anchored at the area's
+    // corner, so it does not move as the view pans, and keeps its spacing when zoomed in.
+    const [vx0, vy0, vx1, vy1] = view && view[2] - view[0] < WORLD_WIDTH ? [Math.max(x0, view[0] + worldShift(view, x0, x1)), Math.max(y0, view[1]), Math.min(x1, view[2] + worldShift(view, x0, x1)), Math.min(y1, view[3])] : [x0, y0, x1, y1];
+    if (!(vx1 > vx0 && vy1 > vy0)) return [];
     let s = spacing;
-    while (((x1 - x0) / s) * ((y1 - y0) / s) > MAX_PATTERN_MARKS * 2) s *= 1.5;
+    while (((vx1 - vx0) / s) * ((vy1 - vy0) / s) > MAX_PATTERN_MARKS * 2) s *= 1.5;
     const out: P[] = [];
-    let row = 0;
-    for (let y = y0 + s / 2; y < y1; y += s, row++) {
+    let row = Math.max(0, Math.floor((vy0 - y0) / s - 0.5));
+    for (let y = y0 + s / 2 + row * s; y < vy1; y += s, row++) {
+        if (y < vy0) continue;
         const xs = crossingsAt(ring, y);
-        for (let x = x0 + (row % 2 && !aligned ? s : s / 2); x < x1; x += s) {
+        const start = x0 + (row % 2 && !aligned ? s : s / 2);
+        for (let x = start + Math.max(0, Math.floor((vx0 - start) / s)) * s; x < vx1; x += s) {
             if (insideAt(xs, x)) out.push([x, y]);
             if (out.length >= MAX_PATTERN_MARKS) return out;
         }
@@ -365,6 +407,8 @@ function gridInside(ring: readonly P[], spacing: number, aligned = false): P[] {
 export function paintAreaStyle<C extends string>(style: AreaStyleDef<C>, ctx: StyleContext, options: AreaStyleOptions = {}): Paint[] {
     const {walker: w, resolution: res, main} = ctx;
     const ring = w.slice(0, w.length);
+    // An area whose points coincide has no outline to draw, fill or label.
+    if (ring.length < 2) return [];
     const paints: Paint[] = [];
     const filledByOperator = options.filled !== undefined;
     const place = {resolution: res, main, colors: ctx.colors};
@@ -377,7 +421,7 @@ export function paintAreaStyle<C extends string>(style: AreaStyleDef<C>, ctx: St
     if (style.dots) {
         const c = css(style.dots.color, ctx) ?? main;
         const r = style.dots.radiusPx * res;
-        for (const p of gridInside(ring, style.dots.spacingPx * res, style.dots.aligned)) {
+        for (const p of gridInside(ring, style.dots.spacingPx * res, style.dots.aligned, grown(ctx.extent, VIEW_MARGIN_PX * res))) {
             const circle: P[] = [];
             for (let i = 0; i <= 8; i++) circle.push([p[0] + r * Math.cos((i * Math.PI) / 4), p[1] + r * Math.sin((i * Math.PI) / 4)]);
             paints.push({role: 'decoration', geometry: {type: 'Polygon', coordinates: [circle]}, fill: {color: c}});
@@ -389,7 +433,7 @@ export function paintAreaStyle<C extends string>(style: AreaStyleDef<C>, ctx: St
         const d = extent * 0.7;
         const inside = scanlines(ring);
         const stamp = glyphStamp(glyph, place);
-        for (const p of gridInside(ring, style.pattern.spacingPx * res)) {
+        for (const p of gridInside(ring, style.pattern.spacingPx * res, false, grown(ctx.extent, VIEW_MARGIN_PX * res))) {
             // Only marks wholly inside, so a pattern never spills over the outline.
             const [x, y] = p;
             if (!(inside(x - d, y - d) && inside(x + d, y - d) && inside(x + d, y + d) && inside(x - d, y + d))) continue;
@@ -418,7 +462,8 @@ export function paintAreaStyle<C extends string>(style: AreaStyleDef<C>, ctx: St
         const slots = evenSlots(w.length, style.outlineGlyph.spacingPx * res);
         // A glyph's top is left of travel; on a ring traced with the outside to the right, a half turn more.
         const turn = outwardSide(ring) === 1 ? 0 : Math.PI;
-        for (let i = 0; i < slots.count; i++) {
+        const spans = visibleSpans(w, ctx.extent, VIEW_MARGIN_PX * res);
+        for (const [lo, hi] of visibleSlots(spans, slots.count, slots.spacing)) for (let i = lo; i <= hi; i++) {
             const {point, dir} = w.at((i + 0.5) * slots.spacing);
             paints.push(...paintGlyph(style.outlineGlyph.glyph, {at: point, ...place, rotation: Math.atan2(dir[1], dir[0]) + turn}));
         }

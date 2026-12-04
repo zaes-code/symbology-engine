@@ -14,9 +14,25 @@ the npm publish dates — when a version actually became installable.
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-12-03
+
 ### Changed
 
+- A point symbol is picked, outlined and dragged where its host says it is drawn (`ViewAdapter.pointOffsetPx`), else
+  up its leader line as before; whether it is lifted is decided per symbol.
+- A point moved on the map keeps its height (a track's altitude).
 - **The npm page links to the source and the issue tracker** (`repository`, `homepage`, `bugs`).
+
+### Fixed
+
+- **A step whose place has no ground under it is refused**: a drag, turn, resize, nudge, copy, insert or drawing click
+  over a 3D view's sky no longer writes a point that is not a number.
+- **A point's location handle follows the move rule**: it is shown and dragged only where moving is allowed, and its
+  drag is checked as a move.
+- **An area closed by clicking its first point** keeps no duplicate last vertex.
+- **Detaching the editor mid-gesture ends the gesture.**
+- **Hover costs less**: it is tested once an animation frame, and a graphic is looked at in full only near its box on
+  the screen. On a 3D globe, hover follows a pan that closes in.
 
 ## [0.7.0] — 2026-11-23
 

@@ -318,14 +318,28 @@ export function parsePath(d: string): Subpath[] {
 }
 
 const pathCache = new Map<string, Subpath[]>();
+/**
+ * At most this many parsed paths are kept, the least recently used dropped first: a family may build
+ * paths from values (a box sized to its text), which would otherwise grow the cache without limit.
+ */
+const PATH_CACHE_MAX = 2000;
 /** Parsed path data is pure in its input, so it is parsed once per string. */
 function parsed(d: string): Subpath[] {
     let p = pathCache.get(d);
-    if (!p) {
-        p = parsePath(d);
+    if (p) {
+        pathCache.delete(d);
         pathCache.set(d, p);
+        return p;
     }
+    p = parsePath(d);
+    if (pathCache.size >= PATH_CACHE_MAX) pathCache.delete(pathCache.keys().next().value as string);
+    pathCache.set(d, p);
     return p;
+}
+
+/** How many parsed paths are cached (for tests). */
+export function pathCacheSize(): number {
+    return pathCache.size;
 }
 
 // ── painting ───────────────────────────────────────────────────────────────────
@@ -413,7 +427,7 @@ export function paintGlyph(glyph: GlyphDef, place: GlyphPlacement): Paint[] {
                     const pts = sub.points.map(([gx, gy]) => map(gx, gy));
                     return closedRing(sub.points) ? pts : [...pts, pts[0]];
                 });
-                out.push({role: 'decoration', geometry: {type: 'Polygon', coordinates}, fill: {color: fill}, ...(stroke ? {stroke: {color: stroke, widthPx, ...ends}} : {})});
+                out.push({role: 'decoration', geometry: {type: 'Polygon', coordinates}, fill: {color: fill}, ...(stroke ? {stroke: {color: stroke, widthPx, ...(dashPx ? {dashPx} : {}), ...ends}} : {})});
             }
             continue;
         }
@@ -421,7 +435,7 @@ export function paintGlyph(glyph: GlyphDef, place: GlyphPlacement): Paint[] {
             const pts = sub.points.map(([gx, gy]) => map(gx, gy));
             if (fill && pts.length >= 3) {
                 const ring = sub.closed ? pts : [...pts, pts[0]];
-                out.push({role: 'decoration', geometry: {type: 'Polygon', coordinates: [ring]}, fill: {color: fill}, ...(stroke ? {stroke: {color: stroke, widthPx, ...ends}} : {})});
+                out.push({role: 'decoration', geometry: {type: 'Polygon', coordinates: [ring]}, fill: {color: fill}, ...(stroke ? {stroke: {color: stroke, widthPx, ...(dashPx ? {dashPx} : {}), ...ends}} : {})});
             } else if (stroke) {
                 out.push({role: 'decoration', geometry: {type: 'LineString', coordinates: pts}, stroke: {color: stroke, widthPx, ...(dashPx ? {dashPx} : {}), ...ends}});
             }

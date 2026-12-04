@@ -11,7 +11,7 @@
  * Nothing here is an editing rule. A host never decides what a click means; a handler does.
  */
 
-import type {Position} from 'geojson';
+import type {Feature, LineString, Point, Polygon, Position} from 'geojson';
 import type {Paint} from './paint.js';
 
 export type Pixel = [number, number];
@@ -28,6 +28,13 @@ export interface ViewAdapter {
      * 0: on the location.
      */
     pointLiftPx?(): number;
+    /**
+     * Where one point symbol is drawn from its location's pixel, in CSS pixels, when the host draws it
+     * somewhere of its own (a globe draws a track at its altitude: straight up in the world, which a
+     * perspective view leans). An editor picks, outlines and drags it there. Absent, or undefined for a
+     * symbol: {@link pointLiftPx} straight up the screen.
+     */
+    pointOffsetPx?(feature: Feature<Point | LineString | Polygon>): Pixel | undefined;
 }
 
 export interface PointerInput {

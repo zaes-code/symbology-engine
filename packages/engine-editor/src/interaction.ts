@@ -171,6 +171,12 @@ function distanceToSegment(p: Pixel, a: Pixel, b: Pixel): number {
 
 const near = (a: Pixel, b: Pixel, r: number) => Math.hypot(a[0] - b[0], a[1] - b[1]) <= r;
 
+/**
+ * Whether a place is somewhere: a 3D view has no ground under the sky, and answers `NaN` there. A step
+ * to such a place is skipped, as a refused one is, so a drag over the sky leaves the graphic where it was.
+ */
+const finite = (p: readonly number[]) => Number.isFinite(p[0]) && Number.isFinite(p[1]);
+
 /** Arrow keys, as a one-pixel screen offset (y down). */
 const NUDGE: Record<string, [number, number]> = {ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1]};
 
@@ -185,6 +191,15 @@ function bearing(a: Position, b: Position): number {
 
 /** How close a click must be to a point graphic's anchor to pick it. */
 const POINT_HIT_PX = 18;
+
+/** Places whose spot on the screen tells one view from another: round the equator, and the poles' way. */
+const VIEW_PROBES: [number, number][] = [[0, 0], [90, 0], [180, 0], [-90, 0], [0, 60], [0, -60], [45, 30]];
+
+/**
+ * Spots on the screen whose ground tells one view from another the other way round. Zoomed in close on a
+ * 3D globe every place above is behind the horizon, so it is these that change with a pan or a zoom.
+ */
+const SCREEN_PROBES: Pixel[] = [[0, 0], [256, 0], [0, 256], [256, 256], [512, 512]];
 
 /** The resize handle sits down and to the right of a point symbol, on the diagonal. */
 const RESIZE_DIAGONAL = Math.SQRT1_2;
@@ -213,6 +228,13 @@ export class SymbolInteraction<K extends string, P extends {name: string}> {
     /** Whether the gesture in progress has changed anything, so a click without a drag commits nothing. */
     private dragMoved = false;
     private hover: {kind: HandleMark['kind']; index: number} | null = null;
+    /** A line's or area's outline box in projected meters, by graphic: its outline depends on the graphic alone. */
+    private readonly outlineBoxes = new WeakMap<SymbolFeature<K, P>, [number, number, number, number]>();
+    /**
+     * Where on the screen each graphic can be picked, as a box, for the view it was measured on ({@link viewKey});
+     * `null` where it could not be measured.
+     */
+    private readonly screenBoxes = new WeakMap<SymbolFeature<K, P>, {view: string; box: [number, number, number, number] | null}>();
     private options: EditorOptions<SymbolFeature<K, P>>;
     private readonly listeners = new Set<EditorListener>();
     private readonly unsubscribe: () => void;
@@ -320,6 +342,8 @@ export class SymbolInteraction<K extends string, P extends {name: string}> {
         if (this.modeValue !== 'drawing' || !this.drawName) return null;
         const kind = this.kindOf(this.drawName);
         const points = this.distinctPoints(this.drawPoints);
+        // An area closed by clicking its first point again: the ring closes itself, so that click is not a point.
+        if (kind === 'area' && points.length > 1 && near(this.view.toPixel(points[points.length - 1]), this.view.toPixel(points[0]), SAME_POINT_PX)) points.pop();
         let feature: SymbolFeature<K, P>;
         if (kind === 'point') {
             if (points.length < this.pointClicks(this.drawName)) return null;
@@ -365,7 +389,9 @@ export class SymbolInteraction<K extends string, P extends {name: string}> {
         const f = this.selectedFeature();
         if (!f || !this.may('duplicate', f)) return null;
         const {name, ...rest} = this.propsOf(f);
-        const copy = this.feature(name, this.shifted(drawnPoints(f), offsetPx, offsetPx), rest as Omit<P, 'name'>);
+        const points = this.shifted(drawnPoints(f), offsetPx, offsetPx);
+        if (!points) return null;
+        const copy = this.feature(name, points, rest as Omit<P, 'name'>);
         if (!this.vet('duplicate', null, null, copy)) return null;
         const id = this.collection.add(copy);
         this.selectedIdValue = id;
@@ -378,7 +404,8 @@ export class SymbolInteraction<K extends string, P extends {name: string}> {
     nudgeSelected(dxPx: number, dyPx: number): boolean {
         const f = this.selectedFeature();
         if (!f || !this.may('move', f)) return false;
-        if (!this.setPoints('move', f, this.shifted(drawnPoints(f), dxPx, dyPx))) return false;
+        const points = this.shifted(drawnPoints(f), dxPx, dyPx);
+        if (!points || !this.setPoints('move', f, points)) return false;
         this.changed();
         this.commit();
         return true;
@@ -401,6 +428,8 @@ export class SymbolInteraction<K extends string, P extends {name: string}> {
     pointerDown(e: PointerInput): boolean {
         if (this.modeValue === 'drawing') {
             const ll = this.snapped(e.pixel, null);
+            // A click on the sky adds nothing.
+            if (!finite(ll)) return true;
             const last = this.drawPoints[this.drawPoints.length - 1];
             if (!last || !near(this.view.toPixel(last), e.pixel, SAME_POINT_PX)) this.drawPoints.push(ll);
             this.rubber = null;
@@ -430,6 +459,8 @@ export class SymbolInteraction<K extends string, P extends {name: string}> {
                 return true;
             }
             if (handle?.kind === 'vertex') {
+                // A point's one vertex is its location: dragging it moves the graphic, and only a move may.
+                if (this.isPoint(selected) && (handle.centered || !this.may('move', selected))) return true;
                 if (e.altKey) {
                     if (points.length > minimumPointsFor(this.kindOf(this.propsOf(selected).name)) && this.setPoints('reshape', selected, points.filter((_, i) => i !== handle.index))) {
                         this.commit();
@@ -441,8 +472,10 @@ export class SymbolInteraction<K extends string, P extends {name: string}> {
                 return true;
             }
             if (handle?.kind === 'insert') {
+                const at = this.view.toLonLat(e.pixel);
+                if (!finite(at)) return true;
                 const next = [...points];
-                next.splice(handle.index, 0, this.view.toLonLat(e.pixel));
+                next.splice(handle.index, 0, at);
                 if (!this.setPoints('reshape', selected, next)) return true;
                 this.beginVertexDrag(handle.index);
                 // An inserted point is a change even if it is never dragged.
@@ -480,7 +513,9 @@ export class SymbolInteraction<K extends string, P extends {name: string}> {
         switch (this.modeValue) {
             case 'drawing':
                 if (this.drawPoints.length > 0) {
-                    this.rubber = this.snapped(e.pixel, null);
+                    const ll = this.snapped(e.pixel, null);
+                    if (!finite(ll)) return false;
+                    this.rubber = ll;
                     this.changed();
                 }
                 return false;
@@ -488,7 +523,10 @@ export class SymbolInteraction<K extends string, P extends {name: string}> {
                 const f = this.selectedFeature();
                 const rule = f ? this.rotationOf(this.propsOf(f).name) : undefined;
                 if (!f || !rule) return false;
-                const dir = bearing(this.drawnLocation(f), this.view.toLonLat(e.pixel));
+                const to = this.view.toLonLat(e.pixel);
+                const from = this.drawnLocation(f);
+                if (!finite(to) || !finite(from)) return true;
+                const dir = bearing(from, to);
                 if (dir !== rule.get(this.propsOf(f)) && this.setProperties('rotate', f, rule.set(dir))) this.dragMoved = true;
                 this.changed();
                 return true;
@@ -500,6 +538,7 @@ export class SymbolInteraction<K extends string, P extends {name: string}> {
                 const center = this.symbolCenter(f);
                 const res = this.resolutionAt(drawnPoints(f)[0]);
                 const scale = Math.hypot(e.pixel[0] - center[0], e.pixel[1] - center[1]) / rule.radiusPx;
+                if (!Number.isFinite(scale) || !Number.isFinite(res)) return true;
                 const patch = rule.set(Math.max(0.1, scale), res);
                 const props = this.propsOf(f);
                 if (rule.get({...props, ...patch} as P, res) !== rule.get(props, res) && this.setProperties('resize', f, patch)) this.dragMoved = true;
@@ -510,8 +549,11 @@ export class SymbolInteraction<K extends string, P extends {name: string}> {
                 const f = this.selectedFeature();
                 if (!f) return false;
                 const next = drawnPoints(f);
-                next[this.dragIndex] = this.snapped(e.pixel, f.id as string);
-                if (this.setPoints('reshape', f, next)) this.dragMoved = true;
+                const to = this.snapped(e.pixel, f.id as string);
+                if (!finite(to)) return true;
+                next[this.dragIndex] = to;
+                // A point's one vertex is its location: dragging it is a move.
+                if (this.setPoints(this.isPoint(f) ? 'move' : 'reshape', f, next)) this.dragMoved = true;
                 this.changed();
                 return true;
             }
@@ -524,16 +566,21 @@ export class SymbolInteraction<K extends string, P extends {name: string}> {
                     // was pressed at, so it stays under the cursor on a tilted map as on a flat one.
                     // Moving the cursor by the ground under it instead made a lifted symbol jump:
                     // that ground lies far past the location, across the terrain.
+                    const ground = this.view.toLonLat([e.pixel[0] + grab[0], e.pixel[1] + grab[1]]);
+                    if (!finite(ground)) return true;
                     const from = toMercator(this.dragStart.points[0]);
-                    const to = toMercatorNear(this.view.toLonLat([e.pixel[0] + grab[0], e.pixel[1] + grab[1]]), from);
+                    const to = toMercatorNear(ground, from);
                     if (this.setPoints('move', f, [fromMercator(to)])) this.dragMoved = true;
                     this.changed();
                     return true;
                 }
                 // Translate in projected meters, so the shape is unchanged wherever it is dragged.
                 // A drag across the antimeridian is a short one: b on a's side of it.
-                const a = toMercator(this.view.toLonLat(this.dragStart.pixel));
-                const b = toMercatorNear(this.view.toLonLat(e.pixel), a);
+                const pressed = this.view.toLonLat(this.dragStart.pixel);
+                const under = this.view.toLonLat(e.pixel);
+                if (!finite(pressed) || !finite(under)) return true;
+                const a = toMercator(pressed);
+                const b = toMercatorNear(under, a);
                 const dx = b[0] - a[0];
                 const dy = b[1] - a[1];
                 const moved = this.dragStart.points.map((c) => {
@@ -614,9 +661,12 @@ export class SymbolInteraction<K extends string, P extends {name: string}> {
         return '';
     }
 
-    /** Whether a pixel is over a graphic, for a renderer's hover cursor. */
+    /**
+     * Whether a pixel is over a graphic, for a renderer's hover cursor. Asked on every idle pointer move,
+     * so a graphic is looked at in full only when the pointer is near its box on the screen.
+     */
     isOverGraphic(pixel: Pixel): boolean {
-        return this.graphicAt(pixel) !== null;
+        return this.graphicAt(pixel, true) !== null;
     }
 
     /** What a renderer draws with the graphics. */
@@ -647,7 +697,7 @@ export class SymbolInteraction<K extends string, P extends {name: string}> {
             const hot = (kind: HandleMark['kind'], index: number) => this.hover?.kind === kind && this.hover.index === index;
             out.selection = f;
             // Outlined by its drawn box on the ground; lifted, the box is up in the air, not on the ground.
-            const box = kind === 'point' && (this.view.pointLiftPx?.() ?? 0) === 0 ? this.pickBoxOf(f, this.drawnAnchor(f)) : null;
+            const box = kind === 'point' && !this.isLifted(f) ? this.pickBoxOf(f, this.drawnAnchor(f)) : null;
             if (box) {
                 // The symbol's drawn box, where the family draws it round its anchor.
                 const [x0, y0, x1, y1] = box;
@@ -678,6 +728,10 @@ export class SymbolInteraction<K extends string, P extends {name: string}> {
 
     private kindOf(name: P['name']) {
         return this.family.schema.geometryOf(name);
+    }
+
+    private isPoint(f: SymbolFeature<K, P>): boolean {
+        return this.kindOf(this.propsOf(f).name) === 'point';
     }
 
     private directionOf(name: P['name']): DirectionRule<P> | undefined {
@@ -719,6 +773,10 @@ export class SymbolInteraction<K extends string, P extends {name: string}> {
 
     /** New points for a graphic, if the host allows them. */
     private setPoints(action: EditorAction, f: SymbolFeature<K, P>, points: Position[]): boolean {
+        if (!points.every(finite)) return false;
+        // A point moved on the map keeps its height (a track's altitude): the pointer gives a place, not a height.
+        const z = f.geometry.type === 'Point' ? f.geometry.coordinates[2] : undefined;
+        if (typeof z === 'number' && Number.isFinite(z) && points.length === 1 && points[0].length === 2) points = [[points[0][0], points[0][1], z]];
         const id = f.id as string;
         const after: SymbolFeature<K, P> = {...f, geometry: geometryForKind(this.kindOf(this.propsOf(f).name), points)};
         if (!this.vet(action, id, f, after)) return false;
@@ -767,12 +825,18 @@ export class SymbolInteraction<K extends string, P extends {name: string}> {
         return this.view.toLonLat(pixel);
     }
 
-    /** Points moved by a screen offset, translated in projected meters so the shape is kept. */
-    private shifted(points: Position[], dxPx: number, dyPx: number): [number, number][] {
+    /**
+     * Points moved by a screen offset, translated in projected meters so the shape is kept; `null` when the
+     * offset cannot be measured there (the graphic or the place it would go is off the ground).
+     */
+    private shifted(points: Position[], dxPx: number, dyPx: number): [number, number][] | null {
         if (points.length === 0) return [];
         const a = this.view.toPixel(points[0]);
-        const m0 = toMercator(this.view.toLonLat(a));
-        const m1 = toMercatorNear(this.view.toLonLat([a[0] + dxPx, a[1] + dyPx]), m0);
+        const from = this.view.toLonLat(a);
+        const to = this.view.toLonLat([a[0] + dxPx, a[1] + dyPx]);
+        if (!finite(from) || !finite(to)) return null;
+        const m0 = toMercator(from);
+        const m1 = toMercatorNear(to, m0);
         const dx = m1[0] - m0[0];
         const dy = m1[1] - m0[1];
         return points.map((c) => {
@@ -787,9 +851,9 @@ export class SymbolInteraction<K extends string, P extends {name: string}> {
      * (one on the slope in front, one far behind), and the scale read there jumped fivefold as a
      * symbol moved, throwing the handles placed by it.
      */
-    private resolutionAt(lonLat: Position): number {
+    private resolutionAt(lonLat: Position, pixel?: Pixel): number {
         const m = toMercator(lonLat);
-        const a = this.view.toPixel(lonLat);
+        const a = pixel ?? this.view.toPixel(lonLat);
         const b = this.view.toPixel(fromMercator([m[0] + RESOLUTION_STEP_M, m[1]]));
         const px = Math.hypot(b[0] - a[0], b[1] - a[1]);
         if (px > 0 && Number.isFinite(px)) return RESOLUTION_STEP_M / px;
@@ -807,9 +871,25 @@ export class SymbolInteraction<K extends string, P extends {name: string}> {
     }
 
     private symbolCenter(f: SymbolFeature<K, P>): Pixel {
-        const lift = this.view.pointLiftPx?.() ?? 0;
+        const lift = this.liftOf(f);
         const a = this.drawnAnchor(f);
-        return [a[0], a[1] - lift];
+        return [a[0] + lift[0], a[1] + lift[1]];
+    }
+
+    /**
+     * How far a point symbol is drawn from its location's pixel by the host: where the host says for this
+     * symbol (a track at its altitude on a globe), else up its leader line, else not at all.
+     */
+    private liftOf(f: SymbolFeature<K, P>): Pixel {
+        const own = this.view.pointOffsetPx?.(f);
+        if (own && finite(own)) return own;
+        return [0, -(this.view.pointLiftPx?.() ?? 0)];
+    }
+
+    /** Whether a point symbol is drawn away from its location by the host (a leader line, an altitude). */
+    private isLifted(f: SymbolFeature<K, P>): boolean {
+        const [dx, dy] = this.liftOf(f);
+        return dx !== 0 || dy !== 0;
     }
 
     /** Where a point symbol's anchor is drawn on screen: its location, moved by the painter's drawn offset. */
@@ -836,7 +916,7 @@ export class SymbolInteraction<K extends string, P extends {name: string}> {
      */
     private drawnLocation(f: SymbolFeature<K, P>): Position {
         const at = drawnPoints(f)[0];
-        if ((this.view.pointLiftPx?.() ?? 0) > 0 || !this.family.painter.drawnOffset?.(f, this.resolutionAt(at))) return at;
+        if (this.isLifted(f) || !this.family.painter.drawnOffset?.(f, this.resolutionAt(at))) return at;
         return this.view.toLonLat(this.drawnAnchor(f));
     }
 
@@ -860,12 +940,13 @@ export class SymbolInteraction<K extends string, P extends {name: string}> {
             const corner = this.may('resize', f) ? this.resizeHandle(f) : null;
             if (corner) out.push({lonLat: corner, kind: 'resize', index: 0});
         }
-        if (!this.may('reshape', f)) return out;
+        // A point's only vertex is its location: its handle moves the graphic, so a move decides it.
+        if (!this.may(kind === 'point' ? 'move' : 'reshape', f)) return out;
         // A point's only vertex is its anchor: shown, since in 3D it marks where the symbol stands. A point
         // drawn away from its location (on a flat map) has it where it is drawn, over the symbol.
         const offset = kind === 'point' && this.family.painter.drawnOffset?.(f, this.resolutionAt(points[0]));
         if (offset) {
-            if ((this.view.pointLiftPx?.() ?? 0) === 0) out.push({lonLat: this.view.toLonLat(this.drawnAnchor(f)), kind: 'vertex', index: 0, anchor: true, centered: true});
+            if (!this.isLifted(f)) out.push({lonLat: this.view.toLonLat(this.drawnAnchor(f)), kind: 'vertex', index: 0, anchor: true, centered: true});
             else {
                 // On leader lines the location is shared with the others drawn there (its dot is theirs), and the
                 // ground under the symbol is far off: the handle stands on the location, moved up to the symbol.
@@ -938,14 +1019,18 @@ export class SymbolInteraction<K extends string, P extends {name: string}> {
      * anywhere inside an area the family picks inside (a filled one). Any other area is picked by
      * its outline only, so a large one does not swallow every click meant to pan the map.
      */
-    private graphicAt(pixel: Pixel): string | null {
+    private graphicAt(pixel: Pixel, quick = false): string | null {
         const tolerance = this.options.hitTolerancePx ?? HIT_TOLERANCE_PX;
+        // No key (nothing to tell the view by): every graphic is measured, as a click measures it.
+        const view = quick ? this.viewKey(tolerance) : null;
         const list = this.collection.list();
-        const lifted = (this.view.pointLiftPx?.() ?? 0) > 0;
         // On leader lines, a location's dot picks the symbol standing on it before any picture drawn over the
         // dot (a group's lower units hang below its location, over its dot): a picture hit is kept while the
-        // rest are looked through for a dot, in the same pass.
+        // rest are looked through for a dot, in the same pass. Whether a symbol is lifted is its own: a track
+        // at its altitude is, a symbol on the ground beside it may not be.
         let pictureHit: string | null = null;
+        const leaders = (this.view.pointLiftPx?.() ?? 0) > 0;
+        let lifted = leaders;
         const hit = (id: string): string | null => {
             if (!lifted) return id;
             pictureHit ??= id;
@@ -955,6 +1040,8 @@ export class SymbolInteraction<K extends string, P extends {name: string}> {
             const f = list[k];
             const props = this.propsOf(f);
             const kind = this.kindOf(props.name);
+            if (view && this.farFrom(f, kind, pixel, tolerance, view)) continue;
+            lifted = kind === 'point' ? this.isLifted(f) : leaders;
             if (kind === 'point') {
                 const a = this.view.toPixel(drawnPoints(f)[0]);
                 // A symbol drawn away from its location shares that location's dot with others (a unit in a
@@ -985,6 +1072,90 @@ export class SymbolInteraction<K extends string, P extends {name: string}> {
             if (on && hit(f.id as string)) return f.id as string;
         }
         return pictureHit;
+    }
+
+    /**
+     * The view as the screen boxes were measured on it: where a few fixed places are on the screen, how far
+     * up points are lifted, and the pick sizes. A pan, a zoom, a turn or a tilt moves at least one of the
+     * places, so a box measured on another view is measured again.
+     */
+    private viewKey(tolerance: number): string | null {
+        let seen = false;
+        const text = (values: readonly number[], digits: number) =>
+            values.map((v) => (Number.isFinite(v) ? ((seen = true), v.toFixed(digits)) : '-')).join(',');
+        const places = VIEW_PROBES.map((ll) => text(this.view.toPixel(ll), 3));
+        const spots = SCREEN_PROBES.map((px) => text(this.view.toLonLat(px), 9));
+        if (!seen) return null;
+        return `${places.join(';')}|${spots.join(';')}|${this.view.pointLiftPx?.() ?? 0}|${tolerance}|${this.handleRadiusPx}`;
+    }
+
+    /**
+     * Whether a graphic is plainly too far from a pixel to be under it, without painting it: outside its box
+     * on the screen, measured once for a view. A graphic that cannot be placed on the screen is never far.
+     */
+    private farFrom(f: SymbolFeature<K, P>, kind: string, pixel: Pixel, tolerance: number, view: string): boolean {
+        let kept = this.screenBoxes.get(f);
+        if (kept?.view !== view) {
+            kept = {view, box: kind === 'point' ? this.pointBox(f, tolerance) : this.outlineBox(f, tolerance)};
+            this.screenBoxes.set(f, kept);
+        }
+        const b = kept.box;
+        return !!b && (pixel[0] < b[0] || pixel[0] > b[2] || pixel[1] < b[1] || pixel[1] > b[3]);
+    }
+
+    /**
+     * A line's or area's outline box on the screen, from its box in projected meters, grown by the hit
+     * tolerance and by half its size: on a 3D view terrain and the globe's curve bend the outline between
+     * the box's corners.
+     */
+    private outlineBox(f: SymbolFeature<K, P>, tolerance: number): [number, number, number, number] | null {
+        let box = this.outlineBoxes.get(f);
+        if (!box) {
+            box = [Infinity, Infinity, -Infinity, -Infinity];
+            for (const m of this.family.painter.outline(f)) {
+                box = [Math.min(box[0], m[0]), Math.min(box[1], m[1]), Math.max(box[2], m[0]), Math.max(box[3], m[1])];
+            }
+            this.outlineBoxes.set(f, box);
+        }
+        if (!(box[0] <= box[2])) return null;
+        let x0 = Infinity;
+        let y0 = Infinity;
+        let x1 = -Infinity;
+        let y1 = -Infinity;
+        for (const m of [[box[0], box[1]], [box[2], box[1]], [box[2], box[3]], [box[0], box[3]]]) {
+            const p = this.view.toPixel(fromMercator(m));
+            if (!finite(p)) return null;
+            x0 = Math.min(x0, p[0]);
+            y0 = Math.min(y0, p[1]);
+            x1 = Math.max(x1, p[0]);
+            y1 = Math.max(y1, p[1]);
+        }
+        const grow = tolerance + 2 + Math.max(x1 - x0, y1 - y0) / 2;
+        return [x0 - grow, y0 - grow, x1 + grow, y1 + grow];
+    }
+
+    /**
+     * A point symbol's pick box on the screen: round its location, out as far as it is picked up its leader
+     * line, at its drawn offset, then the far corner of its drawn box, its hit circle or its direction's tip.
+     */
+    private pointBox(f: SymbolFeature<K, P>, tolerance: number): [number, number, number, number] | null {
+        const at = drawnPoints(f)[0];
+        const a = this.view.toPixel(at);
+        const res = this.resolutionAt(at, a);
+        if (!finite(a) || !Number.isFinite(res)) return null;
+        const props = this.propsOf(f);
+        const o = this.family.painter.drawnOffset?.(f, res);
+        const b = this.family.painter.pickBox?.(f, res);
+        let around = Math.max(POINT_HIT_PX * this.scaleOf(f), this.handleRadiusPx + 2);
+        if (b) around = Math.max(around, Math.hypot(Math.max(Math.abs(b.x), Math.abs(b.x + b.width)), Math.max(Math.abs(b.y), Math.abs(b.y + b.height))) + 2);
+        const rule = this.directionOf(props.name);
+        if (rule && rule.get(props) !== undefined) {
+            const m = toMercator(at);
+            const tip = rule.tip(m, rule.get(props) ?? 0, res, props);
+            around = Math.max(around, Math.hypot(tip[0] - m[0], tip[1] - m[1]) / res + tolerance);
+        }
+        const r = Math.hypot(...this.liftOf(f)) + (o ? Math.hypot(o.x, o.y) : 0) + around + 4;
+        return [a[0] - r, a[1] - r, a[0] + r, a[1] + r];
     }
 
     private changed(): void {

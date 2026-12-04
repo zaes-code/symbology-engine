@@ -49,6 +49,13 @@ describe('SymbolCollection with a family it has never heard of', () => {
         expect(c.get(id)!.geometry.type).toBe('Polygon');
     });
 
+    it('refuses a file whose latitudes run past the poles, and keeps longitudes past 180', () => {
+        const c = new SymbolCollection(TOY);
+        const {loaded, skipped} = c.load({type: 'FeatureCollection', features: [toy('Fence', [[0, 0], [1, 95]]), toy('Fence', [[179, 10], [185, 10]]), toy('Fence', [[0, -90], [1, 90]])]});
+        expect(loaded).toHaveLength(2);
+        expect(skipped).toEqual([{index: 0, reason: 'has invalid coordinates'}]);
+    });
+
     it('rebuilds the geometry from drawn points, and removes a field set to undefined', () => {
         const c = new SymbolCollection(TOY);
         const id = c.add(toy('Zone', [[0, 0], [1, 0], [1, 1]], {label: 'A'}));

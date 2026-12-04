@@ -11,6 +11,7 @@
  */
 
 import type {ProjectedPosition as P} from './mercator.js';
+import {minMax} from './arrays.js';
 
 /** A path you can ask for the point and direction at any distance along it. */
 export interface PathWalker {
@@ -64,7 +65,8 @@ export function walker(input: readonly P[]): PathWalker {
         const t = Math.max(0, Math.min(length, to));
         if (t <= f || path.length < 2) return [];
         const out: P[] = [at(f).point];
-        for (let i = 1; i < path.length - 1; i++) if (cum[i] > f && cum[i] < t) out.push(path[i]);
+        // From the segment holding `f`, not from the start: a dashed line slices once per dash.
+        for (let i = segmentAt(f) + 1; i < path.length - 1 && cum[i] < t; i++) if (cum[i] > f) out.push(path[i]);
         out.push(at(t).point);
         return out;
     };
@@ -132,6 +134,8 @@ export function runsOutside(w: PathWalker, gaps: ReadonlyArray<readonly [number,
 
 /** Points along the path displaced sideways by `f(s)` meters, sampled every `step` meters. */
 export function displacedPath(w: PathWalker, from: number, to: number, step: number, f: (s: number) => number): P[] {
+    // A step of zero (a style's wavelength of 0) would sample without end: draw the path undisplaced.
+    if (!(step > 0) || !Number.isFinite(step)) return w.slice(from, to);
     const out: P[] = [];
     const n = Math.max(1, Math.ceil((to - from) / step));
     for (let i = 0; i <= n; i++) {
@@ -179,7 +183,10 @@ export function dashRuns(path: readonly P[], dashPx: readonly number[], resoluti
     while (d < w.length) {
         const len = pattern[i % pattern.length];
         if (i % 2 === 0) {
-            const run = w.slice(d, Math.min(w.length, d + len));
+            // A dash of no length is a dot under a round cap, as OpenLayers and a canvas draw it: keep it
+            // as a run a hundredth of a pixel long, which a renderer that caps its runs turns into a dot.
+            const dot = len > 0 ? 0 : Math.min(resolution * 0.01, w.length - d);
+            const run = dot > 0 ? w.slice(d, d + dot) : w.slice(d, Math.min(w.length, d + len));
             if (run.length >= 2) runs.push(run);
         }
         d += len;
@@ -188,11 +195,15 @@ export function dashRuns(path: readonly P[], dashPx: readonly number[], resoluti
     return runs;
 }
 
-/** The direction of `dir` as an angle, turned so text along it reads left to right. */
-export function uprightAngle(dir: P): number {
+/**
+ * The direction of `dir` as an angle, turned so text along it reads left to right on the screen: on a
+ * view that turns the map by `viewRotation` ({@link PaintContext.rotation}), leftward is judged there.
+ */
+export function uprightAngle(dir: P, viewRotation = 0): number {
     let a = Math.atan2(dir[1], dir[0]);
-    if (a > Math.PI / 2) a -= Math.PI;
-    else if (a <= -Math.PI / 2) a += Math.PI;
+    const onScreen = Math.atan2(Math.sin(a + viewRotation), Math.cos(a + viewRotation));
+    if (onScreen > Math.PI / 2) a -= Math.PI;
+    else if (onScreen <= -Math.PI / 2) a += Math.PI;
     return a;
 }
 
@@ -288,9 +299,9 @@ export function pointInRing(p: readonly number[], ring: readonly (readonly numbe
 
 /** The ring's bounding box: [minX, minY, maxX, maxY]. */
 export function boundsOf(ring: readonly P[]): [number, number, number, number] {
-    const xs = ring.map((c) => c[0]);
-    const ys = ring.map((c) => c[1]);
-    return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+    const [x0, x1] = minMax(ring.map((c) => c[0]));
+    const [y0, y1] = minMax(ring.map((c) => c[1]));
+    return [x0, y0, x1, y1];
 }
 
 /** The centroid of a ring's area (falls back to the vertex mean for a degenerate ring). */
@@ -331,6 +342,8 @@ function distanceToRing(p: P, ring: readonly P[]): number {
  * a U), this is where its label and center mark go.
  */
 export function ringInteriorPoint(ring: readonly P[]): P {
+    if (ring.length === 0) return [0, 0];
+    if (ring.length < 4 || Math.abs(signedArea2(ring)) < 1e-9) return ringCentroid(ring);
     const [x0, y0, x1, y1] = boundsOf(ring as P[]);
     let best: P = ring[0];
     let bestD = -1;
@@ -364,6 +377,8 @@ export function ringInteriorPoint(ring: readonly P[]): P {
  * its {@link fitScaleInRing}.
  */
 export function labelAnchorInRing(ring: readonly P[], halfW: number, halfH: number): {at: P; scale: number} {
+    // A ring with no area (its points coincide, or lie on one line) holds no label.
+    if (ring.length < 4 || Math.abs(signedArea2(ring)) < 1e-9) return {at: ring.length ? ringCentroid(ring) : [0, 0], scale: 0};
     const c = ringCentroid(ring);
     const atCentroid = pointInRing(c, ring) ? fitScaleInRing(c, halfW, halfH, ring) : 0;
     if (atCentroid >= 1) return {at: c, scale: 1};

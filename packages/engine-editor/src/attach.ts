@@ -29,7 +29,7 @@ export function editorOverlay<K extends string, P extends {name: string}>(editor
         const stroke = {color: cfg.guideColor ?? cfg.handleColor, widthPx: 1, ...(dashPx.length ? {dashPx} : {})};
         over.push({role: 'decoration', geometry: {type: 'LineString', coordinates: continuousLonLat(guide).map(toMercator)}, stroke});
     }
-    if (draft) over.push(...paintAll(editor.family.painter, draft, {resolution}));
+    if (draft) for (const p of paintAll(editor.family.painter, draft, {resolution})) over.push(p);
     // Vertex, rotate and resize handles are solid in their color, ringed; an insert handle is hollow. A
     // family's look for a kind of handle goes over that.
     const solid: Record<Exclude<HandleMark['kind'], 'insert'>, string> = {
@@ -77,6 +77,22 @@ export function attachEditor<K extends string, P extends {name: string}>(host: M
     editor.setView(host.view);
     const render = () => host.setOverlay(editorOverlay(editor, host.resolution()));
     const cursor = (pixel?: [number, number]) => host.setCursor(editor.cursor() || (pixel && editor.isOverGraphic(pixel) ? 'pointer' : ''));
+    // Whether a graphic is under the pointer is asked once a frame, where the pointer last was: a mouse
+    // reports moves faster than the screen shows them, and each answer looks through every graphic. With
+    // no animation frames (a test in Node) every move is answered.
+    const frames = globalThis as {requestAnimationFrame?: (cb: () => void) => number; cancelAnimationFrame?: (id: number) => void};
+    let hoverAt: [number, number] | null = null;
+    let hoverFrame: number | undefined;
+    const hover = (pixel: [number, number]) => {
+        if (typeof frames.requestAnimationFrame !== 'function') return cursor(pixel);
+        hoverAt = pixel;
+        hoverFrame ??= frames.requestAnimationFrame(() => {
+            hoverFrame = undefined;
+            const at = hoverAt;
+            hoverAt = null;
+            if (at) cursor(at);
+        });
+    };
 
     const stopListening = host.listen({
         pointerDown: (e) => {
@@ -86,7 +102,7 @@ export function attachEditor<K extends string, P extends {name: string}>(host: M
         },
         pointerMove: (e) => {
             const consumed = editor.pointerMove(e);
-            if (Number.isFinite(e.pixel[0])) cursor(e.pixel);
+            if (Number.isFinite(e.pixel[0])) hover(e.pixel);
             return consumed;
         },
         pointerUp: (e) => {
@@ -107,6 +123,11 @@ export function attachEditor<K extends string, P extends {name: string}>(host: M
     render();
     return () => {
         stopListening();
+        if (hoverFrame !== undefined) frames.cancelAnimationFrame?.(hoverFrame);
+        hoverFrame = undefined;
+        // A gesture under way ends here, as a release would end it: the editor is not left mid-drag, and a
+        // change it made is committed.
+        if (editor.mode !== 'idle' && editor.mode !== 'drawing') editor.pointerUp();
         stopEditor();
         stopView();
         host.setOverlay(null);

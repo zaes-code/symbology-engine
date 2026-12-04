@@ -87,3 +87,5 @@ export {drawPaintsImage} from './paintsImage.js';
 export type {PaintsImage} from './paintsImage.js';
 export {POINT_LEADER_DEFAULTS, drawPointLeaderImage, pointLeaderLiftPx} from './pointLeader.js';
 export type {PointLeader, PointLeaderImage} from './pointLeader.js';
+export {VIEW_MARGIN_PX, inSpans, visibleSlots, visibleSpans} from './view.js';
+export type {Spans, ViewExtent} from './view.js';

@@ -26,6 +26,10 @@ function fakeMap() {
     };
     return {map, images, log};
 }
+vi.mock('../pointLeader.js', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('../pointLeader.js')>()),
+    drawPointLeaderImage: () => ({canvas: {width: 4, height: 4, getContext: () => ({getImageData: () => ({})})}, widthPx: 4, heightPx: 4, footPx: 2}),
+}));
 const schema = {key: 'm', idPrefix: 'm', label: 'm', isName: () => true, geometryOf: () => 'point', displayName: (n: string) => n, clean: (p: any) => ({...p})} as any;
 const pointOf = (f: any) => f.geometry.coordinates;
 
@@ -40,5 +44,19 @@ describe('MapLibre point images over many updates', () => {
         c.add({type: 'Feature', geometry: {type: 'Point', coordinates: [2, 2]}, properties: {m: {name: 'x', dir: 0}}} as any);
         // The new symbol has a look of its own (direction 0): two images, the old looks still gone.
         expect(images.size, 'after add').toBe(2);
+    });
+});
+
+describe('MapLibre leader lines', () => {
+    it("paints a lifted symbol's underlay as lifted, so its marks start at the location", () => {
+        const {map} = fakeMap();
+        const c = new SymbolCollection(schema);
+        c.add({type: 'Feature', geometry: {type: 'Point', coordinates: [1, 1]}, properties: {m: {name: 'x'}}} as any);
+        const lifted: (boolean | undefined)[] = [];
+        const painter = {paint: () => [], outline: () => [], underlay: (_f: unknown, context: {lifted?: boolean}) => (lifted.push(context.lifted), [])};
+        const maplibre = new SymbolMapLibre(map as never, c as never, painter, {pointImages: {pointOf}});
+        expect(lifted.at(-1)).toBeUndefined();
+        maplibre.setPointLeaders({pointOf});
+        expect(lifted.at(-1)).toBe(true);
     });
 });

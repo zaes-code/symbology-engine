@@ -12,7 +12,7 @@
  */
 
 import type {FeatureCollection, Position} from 'geojson';
-import {drawnPoints, geometryForKind, geometryTypeFor, minimumPointsFor, type GeometryKind, type SymbolFeature} from './geometry.js';
+import {drawnPoints, geometryForKind, savedPoints, geometryTypeFor, minimumPointsFor, type GeometryKind, type SymbolFeature} from './geometry.js';
 
 export type CollectionChange = {type: 'add' | 'update' | 'remove'; id: string} | {type: 'reset'};
 export type CollectionListener = (change: CollectionChange) => void;
@@ -49,8 +49,9 @@ export interface CollectionSchema<K extends string, P extends {name: string}> {
 
 let nextId = 1;
 
+/** A finite [lon, lat], its latitude within the poles. Longitude may run past ±180 (continuous points). */
 const isPosition = (p: unknown): p is Position =>
-    Array.isArray(p) && p.length >= 2 && typeof p[0] === 'number' && typeof p[1] === 'number' && isFinite(p[0]) && isFinite(p[1]);
+    Array.isArray(p) && p.length >= 2 && typeof p[0] === 'number' && typeof p[1] === 'number' && isFinite(p[0]) && isFinite(p[1]) && Math.abs(p[1]) <= 90;
 
 export class SymbolCollection<K extends string, P extends {name: string}> implements FeatureSource<SymbolFeature<K, P>> {
     private readonly features = new Map<string, SymbolFeature<K, P>>();
@@ -80,7 +81,7 @@ export class SymbolCollection<K extends string, P extends {name: string}> implem
     /** Add a graphic; returns its id. A feature without one is given one. */
     add(feature: SymbolFeature<K, P>): string {
         const id = feature.id !== undefined && !this.features.has(String(feature.id)) ? String(feature.id) : this.newId();
-        this.features.set(id, this.make(id, this.propsOf(feature), drawnPoints(feature)));
+        this.features.set(id, this.make(id, this.propsOf(feature), savedPoints(feature)));
         this.emit({type: 'add', id});
         return id;
     }
@@ -108,6 +109,8 @@ export class SymbolCollection<K extends string, P extends {name: string}> implem
     setPoints(id: string, points: readonly Position[]): void {
         const f = this.features.get(id);
         if (!f) return;
+        // A point off the globe (a pointer over the sky, in a 3D view) is not a place: the change is refused.
+        if (!points.every(isPosition)) return;
         this.features.set(id, {...f, geometry: geometryForKind(this.schema.geometryOf(this.propsOf(f).name), points)});
         this.emit({type: 'update', id});
     }
@@ -191,8 +194,11 @@ export class SymbolCollection<K extends string, P extends {name: string}> implem
             const points = drawnPoints(f as SymbolFeature<K, P>);
             const min = minimumPointsFor(kind);
             if (points.length < min) return void skipped.push({index, reason: `needs at least ${min} points`});
+            // A line or an area whose points coincide has nothing to draw, and nothing to label.
+            const distinct = new Set(points.map((p) => `${p[0]},${p[1]}`)).size;
+            if (kind !== 'point' && distinct < Math.min(min, kind === 'area' ? 3 : 2)) return void skipped.push({index, reason: 'has degenerate geometry (its points coincide)'});
             const id = f.id !== undefined && !this.features.has(String(f.id)) ? String(f.id) : this.newId();
-            this.features.set(id, this.make(id, props, points));
+            this.features.set(id, this.make(id, props, savedPoints(f as SymbolFeature<K, P>)));
             loaded.push(id);
         });
         this.emit({type: 'reset'});

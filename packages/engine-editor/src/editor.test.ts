@@ -337,3 +337,46 @@ describe('a point drawn away from its location (drawnOffset)', () => {
         expect(view.toPixel(drawnPoints(collection.get(away)!)[0]).map(Math.round)).toEqual([190, 170]);
     });
 });
+
+describe('a track the host draws at its altitude (pointOffsetPx)', () => {
+    // Leader lines are on for the others; a point with a height is drawn 20 px right and 80 px up of its location.
+    const globe: ViewAdapter = {
+        ...view,
+        pointLiftPx: () => 48,
+        pointOffsetPx: (f) => (f.geometry.type === 'Point' && f.geometry.coordinates[2] !== undefined ? [20, -80] : undefined),
+    };
+    const track = (collection: SymbolCollection<'toy', ToyProps>) =>
+        collection.add({type: 'Feature', geometry: {type: 'Point', coordinates: [...view.toLonLat([100, 100]), 1500]}, properties: {toy: {name: 'Pin'}}});
+
+    it('keeps the height it was added with', () => {
+        const collection = new SymbolCollection(schema);
+        const id = track(collection);
+        expect(collection.get(id)!.geometry.coordinates[2]).toBe(1500);
+    });
+
+    it('picks it where it is drawn, not up a leader line', () => {
+        const collection = new SymbolCollection(schema);
+        const id = track(collection);
+        const editor = new SymbolInteraction(family, collection, globe);
+        click(editor, 120, 20);
+        expect(editor.selectedId).toBe(id);
+        editor.select(null);
+        // Where a leader line would have stood it: nothing there.
+        click(editor, 100, 52);
+        expect(editor.selectedId).toBeNull();
+    });
+
+    it('drags it by where it is drawn, its location following the cursor, its height kept', () => {
+        const collection = new SymbolCollection(schema);
+        const id = track(collection);
+        const editor = new SymbolInteraction(family, collection, globe);
+        editor.pointerDown(at(120, 20));
+        editor.pointerMove(at(150, 30));
+        editor.pointerUp(at(150, 30));
+        const c = collection.get(id)!.geometry.coordinates as number[];
+        const [x, y] = view.toPixel(c);
+        expect(x).toBeCloseTo(130, 6);
+        expect(y).toBeCloseTo(110, 6);
+        expect(c[2]).toBe(1500);
+    });
+});

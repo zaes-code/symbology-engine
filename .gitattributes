@@ -1,0 +1,7 @@
+# Line endings in the repository are LF. A bin script stays LF in the working tree too: npm
+# rewrites a CRLF bin script on install, which left a Windows checkout showing it changed.
+* text=auto
+*.mjs text eol=lf
+*.sh text eol=lf
+*.png binary
+*.jpg binary

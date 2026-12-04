@@ -61,11 +61,14 @@ export function drawLabelImage(t: PaintText, ratio = 1): HTMLCanvasElement {
     const ctx = imageContext(canvas);
     const font = labelFont(t, sizePx * ratio);
     ctx.font = font;
-    const halo = Math.max(labelHaloPx(t) * ratio, t.outline ? t.outline.widthPx * ratio : 0);
+    // A box replaces the halo, so the halo takes no room in a boxed label: its box is the text and
+    // OpenLayers' padding (4 px each side), the size OpenLayers draws it.
+    const outline = t.outline ? t.outline.widthPx * ratio : 0;
+    const halo = t.boxColor ? outline : Math.max(labelHaloPx(t) * ratio, outline);
     const pad = t.boxColor ? 4 * ratio : 0;
     const lines = textLines(t.text);
     const lineH = sizePx * ratio * TEXT_LINE_HEIGHT;
-    const w = Math.ceil(Math.max(...lines.map((l) => ctx.measureText(l).width)) + halo * 2 + 2 + pad * 2);
+    const w = Math.ceil(Math.max(...lines.map((l) => ctx.measureText(l).width)) + halo * 2 + (t.boxColor ? 0 : 2) + pad * 2);
     const h = Math.ceil(sizePx * ratio * 1.4 + lineH * (lines.length - 1) + halo * 2);
     canvas.width = w;
     canvas.height = h;

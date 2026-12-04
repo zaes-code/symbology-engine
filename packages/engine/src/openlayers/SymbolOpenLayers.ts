@@ -135,13 +135,15 @@ export class SymbolOpenLayers<F extends {id?: string | number}> implements MapHo
             if (!graphic) return [];
             const base = (this.rank.get(String(graphic.id)) ?? 0) * (PAINT_BANDS + 1);
             const at = images?.pointOf(graphic);
+            // OpenLayers turns the view clockwise; a paint's rotation is the map's turn counter-clockwise.
+            const context = {resolution, rotation: -map.getView().getRotation()};
             if (images && at) {
                 const icon = this.pointStyle(graphic, at, images, resolution);
-                const under = painter.underlay?.(graphic, {resolution});
+                const under = painter.underlay?.(graphic, context);
                 if (!under?.length) return icon ? [icon] : [];
                 return [...paintsToStyles(under, base), ...(icon ? [icon] : [])];
             }
-            return paintsToStyles(paintAll(painter, graphic, {resolution}), base);
+            return paintsToStyles(paintAll(painter, graphic, {...context, extent: this.frameExtent(resolution)}), base);
         };
         this.layer = new VectorLayer({...common, source: this.source, style, zIndex: z});
         this.overlayLayer = new VectorLayer({...common, source: this.overlaySource, zIndex: z + 1});
@@ -207,6 +209,29 @@ export class SymbolOpenLayers<F extends {id?: string | number}> implements MapHo
     /** Each graphic's place in the stack: the collection's order. */
     /** By id: a change replaces a graphic's object, never its place. */
     private readonly rank = new Map<string, number>();
+    private extentKey = '';
+    private extentNow: [number, number, number, number] | undefined;
+
+    /**
+     * What this frame shows, plus the layer's render buffer: OpenLayers draws a frame's features over
+     * that, and runs the style function again when the view leaves it, so marks beyond it can be left
+     * out. Read from the view (the style function runs before the frame's own events), once a frame.
+     */
+    private frameExtent(resolution: number): [number, number, number, number] | undefined {
+        const view = this.map.getView();
+        const size = this.map.getSize();
+        const center = view.getCenter();
+        if (!size || !center) return undefined;
+        const key = `${center[0]},${center[1]},${resolution},${view.getRotation()},${size[0]},${size[1]}`;
+        if (key !== this.extentKey) {
+            const e = view.calculateExtent(size);
+            const buffer = (this.layer.getRenderBuffer() ?? 100) * resolution;
+            // Built at the view's own resolution; a style asked at another (a print, an export) is not clipped.
+            this.extentNow = Math.abs(view.getResolution()! - resolution) <= resolution * 1e-9 ? [e[0] - buffer, e[1] - buffer, e[2] + buffer, e[3] + buffer] : undefined;
+            this.extentKey = key;
+        }
+        return this.extentNow;
+    }
     private nextRank = 0;
     private ranks(): void {
         this.rank.clear();
@@ -220,14 +245,23 @@ export class SymbolOpenLayers<F extends {id?: string | number}> implements MapHo
      * draw a new look for each value (a dropped look still in use is drawn again when next needed).
      */
     private readonly pointStyles = new Map<string, Style | null>();
+    /** Each graphic's look key, worked out once: a change replaces the graphic object, so a stale key cannot be read. */
+    private readonly pointKeys = new WeakMap<object, string>();
 
     /**
      * A point symbol's image as an icon style, drawn once per look at the device's pixel ratio: painted at
      * one meter a pixel, so its marks in meters are its size in pixels; the anchor sits on the location.
      */
     private pointStyle(f: F, at: readonly number[], images: OpenLayersPointImages<F>, resolution: number): Style | null {
-        const key = images.imageKey ? images.imageKey(f) : JSON.stringify((f as {properties?: unknown}).properties);
+        let look = this.pointKeys.get(f as object);
+        if (look === undefined) {
+            look = images.imageKey ? images.imageKey(f) : JSON.stringify((f as {properties?: unknown}).properties);
+            this.pointKeys.set(f as object, look);
+        }
         const ratio = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+        // The ratio is part of the look: after a browser zoom, or on another screen, an image drawn at the
+        // old ratio would show at old / new times its size.
+        const key = `${look}@${ratio}`;
         const known = this.pointStyles.get(key);
         // The style is shared by every symbol of one look, all drawn in a frame at one resolution.
         const scale = (k: number) => (Number.isFinite(k) && k > 0 ? k : 1) / ratio;
@@ -238,7 +272,9 @@ export class SymbolOpenLayers<F extends {id?: string | number}> implements MapHo
         const drawn = drawPaintsImage(this.painter.paint(f, {resolution: 1}), toMercator([at[0], at[1]]), 1, ratio);
         const style = drawn
             ? new Style({
-                  image: new Icon({img: drawn.canvas, scale: scale(images.scaleAt ? images.scaleAt(resolution) : 1), anchor: [drawn.anchorPx[0] * ratio, drawn.anchorPx[1] * ratio], anchorXUnits: 'pixels', anchorYUnits: 'pixels'}),
+                  // Turned with the map, as MapLibre's point images (`icon-rotation-alignment: map`) and the
+                  // same symbol drawn as marks are: a barb or an arrow keeps pointing where it points on the map.
+                  image: new Icon({img: drawn.canvas, scale: scale(images.scaleAt ? images.scaleAt(resolution) : 1), anchor: [drawn.anchorPx[0] * ratio, drawn.anchorPx[1] * ratio], anchorXUnits: 'pixels', anchorYUnits: 'pixels', rotateWithView: true}),
                   zIndex: POINT_IMAGE_Z,
               })
             : null;

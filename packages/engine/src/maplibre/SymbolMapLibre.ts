@@ -52,6 +52,8 @@ import {
     type SymbolPainter,
     type ViewAdapter,
 } from '../index.js';
+import {pushAll} from '../arrays.js';
+import type {ViewExtent} from '../view.js';
 
 export interface SymbolMapLibreOptions<F = unknown> {
     /** Insert the layers below this layer id. */
@@ -263,6 +265,12 @@ export class SymbolMapLibre<F> implements MapHost {
         };
         map.on('zoom', onZoom);
         this.disposers.push(() => map.off('zoom', onZoom));
+        // Marks are painted for the view and a screen around it; a pan that leaves that paints again.
+        const onMoveEnd = () => {
+            if (this.paintedExtent && !this.viewWithin(this.paintedExtent)) this.repaint(true, false);
+        };
+        map.on('moveend', onMoveEnd);
+        this.disposers.push(() => map.off('moveend', onMoveEnd));
         // A turn or a tilt moves what the overlay places in pixels (a resize handle, a selection box).
         const onView = () => {
             for (const l of [...this.viewListeners]) l();
@@ -271,10 +279,20 @@ export class SymbolMapLibre<F> implements MapHost {
             this.alignPointImages();
             onView();
         };
+        // A turn, once it ends, repaints the marks: text along a line reads upright on the screen
+        // (PaintContext.rotation). Not on every frame of the turn, as a zoom does.
+        let bearing = map.getBearing?.() ?? 0;
+        const onRotateEnd = () => {
+            if ((map.getBearing?.() ?? 0) === bearing) return;
+            bearing = map.getBearing?.() ?? 0;
+            this.repaint(true, true);
+        };
         map.on('pitch', onPitch);
         map.on('rotate', onView);
+        map.on('rotateend', onRotateEnd);
         this.disposers.push(() => map.off('pitch', onPitch));
         this.disposers.push(() => map.off('rotate', onView));
+        this.disposers.push(() => map.off('rotateend', onRotateEnd));
         this.disposers.push(
             collection.subscribe((change) => {
                 // One graphic changed: only it is sent again. Anything else (an addition, a removal, a new
@@ -494,7 +512,7 @@ export class SymbolMapLibre<F> implements MapHost {
                 add({id: this.id(`${prefix}fill-${b}`), type: 'fill', source: this.id(source), filter: inBand('fill', b), paint: fillPaint});
                 add({id: this.id(`${prefix}line-${b}`), type: 'line', source: this.id(source), filter: inBand('line', b), layout: lineLayout, paint: linePaint});
             }
-            if (source !== 'under') add({id: this.id(`${prefix}label`), type: 'symbol', source: this.id(source), filter: kind('label'), layout: labelLayout});
+            add({id: this.id(`${prefix}label`), type: 'symbol', source: this.id(source), filter: kind('label'), layout: labelLayout});
             // Point symbols as images, each whole, stacked in the collection's order, over the graphics' marks
             // and under the overlay. The order is the source's (`symbol-z-order: source`, the features are
             // written in the collection's order): a `symbol-sort-key` per symbol made MapLibre sort and draw by
@@ -608,6 +626,26 @@ export class SymbolMapLibre<F> implements MapHost {
         this.paintDirty();
     }
 
+    private paintedExtent: ViewExtent | undefined;
+
+    /** The view in EPSG:3857 meters, grown by `grow` times its size on each side; undefined while the map has no size. */
+    private viewExtent(grow: number): ViewExtent | undefined {
+        // A map that cannot say what it shows (a test double, one not laid out yet) gets everything painted.
+        const b = typeof this.map.getBounds === 'function' ? this.map.getBounds() : undefined;
+        if (!b) return undefined;
+        const [x0, y0] = toMercator([b.getWest(), b.getSouth()]);
+        const [x1, y1] = toMercator([b.getEast(), b.getNorth()]);
+        if (!(x1 > x0 && y1 > y0)) return undefined;
+        const gx = (x1 - x0) * grow;
+        const gy = (y1 - y0) * grow;
+        return [x0 - gx, y0 - gy, x1 + gx, y1 + gy];
+    }
+
+    private viewWithin(e: ViewExtent): boolean {
+        const v = this.viewExtent(0);
+        return !v || (v[0] >= e[0] && v[1] >= e[1] && v[2] <= e[2] && v[3] <= e[3]);
+    }
+
     private paintDirty(): void {
         if (this.disposed) return;
         const map = this.map;
@@ -615,6 +653,8 @@ export class SymbolMapLibre<F> implements MapHost {
         const points = map.getSource(this.id('points')) as GeoJSONSource | undefined;
         if (!graphics || !points) return;
         const resolution = resolutionAtZoom(map.getZoom());
+        // A full paint covers the view and a screen around it on every side.
+        if (this.dirtyGraphics || this.dirtyPoints || !this.paintedExtent) this.paintedExtent = this.viewExtent(1);
         // Changed graphics alone, when nothing needs a full paint of the points.
         if (!this.dirtyPoints && this.changed.size) this.paintChanged(points, resolution);
         this.changed.clear();
@@ -744,15 +784,17 @@ export class SymbolMapLibre<F> implements MapHost {
      * the map, under it, among the marks.
      */
     private paintFeature(f: F, resolution: number, order: number, marks: Feature[], symbols: Feature[] | null): void {
-        const under = () => {
-            const u = this.painter.underlay?.(f, {resolution});
-            if (u?.length) marks.push(...paintsToMapLibreFeatures(u, resolution, (p) => this.textImage(p)));
+        const context = {resolution, rotation: ((this.map.getBearing?.() ?? 0) * Math.PI) / 180, extent: this.paintedExtent};
+        const under = (lifted = false) => {
+            const u = this.painter.underlay?.(f, lifted ? {...context, lifted} : context);
+            if (u?.length) pushAll(marks, paintsToMapLibreFeatures(u, resolution, (p) => this.textImage(p)));
         };
         // Leader lines first: switched on, they stand the point symbols up, images or not.
         const leaders = this.leaders;
         const at = leaders?.pointOf(f);
         if (leaders && at) {
-            under();
+            // The symbol stands up its leader line; its underlay stays on the ground, from the location.
+            under(true);
             if (!symbols) return;
             const image = this.leaderImage(f, at, leaders);
             if (image) symbols.push({type: 'Feature', geometry: {type: 'Point', coordinates: [at[0], at[1]]}, properties: {kind: 'leader', image: image.key, offset: [0, image.footPx], order}});
@@ -767,7 +809,7 @@ export class SymbolMapLibre<F> implements MapHost {
             if (image) symbols.push({type: 'Feature', geometry: {type: 'Point', coordinates: [pointAt[0], pointAt[1]]}, properties: {kind: 'point', image: image.key, offset: image.offset, order}});
             return;
         }
-        marks.push(...paintsToMapLibreFeatures(paintAll(this.painter, f, {resolution}), resolution, (p) => this.textImage(p)));
+        pushAll(marks, paintsToMapLibreFeatures(paintAll(this.painter, f, context), resolution, (p) => this.textImage(p)));
     }
 
     private paintOverlay(resolution: number): void {

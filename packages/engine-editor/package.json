@@ -1,6 +1,6 @@
 {
   "name": "@zaes/symbology-editor",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "author": "ZAES",
   "contributors": [
     "Edwin Sanchez <edwin.sanchez@zaes.com>"
@@ -45,7 +45,7 @@
     "./package.json": "./package.json"
   },
   "dependencies": {
-    "@zaes/symbology-engine": "0.7.0"
+    "@zaes/symbology-engine": "0.8.0"
   },
   "publishConfig": {
     "access": "public"
