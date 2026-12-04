@@ -127,7 +127,7 @@ const CURVE_STEPS = 10;
 
 /** Parse SVG path data into flattened subpaths. Curves and arcs become short straight runs. */
 export function parsePath(d: string): Subpath[] {
-    const tokens = d.match(/[a-zA-Z]|[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?/g) ?? [];
+    const tokens = d.match(/[a-zA-Z]|[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?/g) ?? [];
     const out: Subpath[] = [];
     let cur: Subpath | null = null;
     let x = 0;
