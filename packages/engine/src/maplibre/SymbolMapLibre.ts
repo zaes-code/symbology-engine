@@ -253,7 +253,10 @@ export class SymbolMapLibre<F> implements MapHost {
             this.installLayers();
             this.repaintNow();
         };
-        if (map.isStyleLoaded()) install();
+        // A renderer made once the style is described but while its tiles are still coming would miss
+        // 'style.load' (already fired) and find isStyleLoaded() false (it waits for every tile).
+        // getStyle() answers as soon as the style is described, which is all installing needs.
+        if (map.isStyleLoaded() || map.getStyle()) install();
         map.on('style.load', install);
         this.disposers.push(() => map.off('style.load', install));
 
@@ -460,7 +463,9 @@ export class SymbolMapLibre<F> implements MapHost {
 
     private layerIds(): string[] {
         const banded = (prefix: string) => Array.from({length: PAINT_BANDS}, (_, b) => [`${prefix}fill-${b}`, `${prefix}line-${b}`]).flat();
-        return [...banded('under-'), ...banded(''), 'label', 'leader', 'point', ...banded('overlay-'), 'overlay-label', 'handles', 'handle-images', 'handle-offsets'].map((n) => this.id(n));
+        // Every layer install adds, in its order: dispose removes these before their sources, and MapLibre
+        // refuses to remove a source a layer left behind still uses.
+        return [...banded('under-'), 'under-label', ...banded(''), 'label', 'leader', 'point', ...banded('overlay-'), 'overlay-label', 'handles', 'handle-images', 'handle-offsets'].map((n) => this.id(n));
     }
 
     /**

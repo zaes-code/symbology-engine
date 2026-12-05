@@ -14,6 +14,43 @@ the npm publish dates — when a version actually became installable.
 
 ## [Unreleased]
 
+## [0.8.4] — 2026-12-05
+
+### Fixed
+
+- **A MapLibre renderer made while the map's tiles are still loading draws.** It installed its layers at once
+  only if `isStyleLoaded()`, which stays false until every tile and image has come, and otherwise waited for a
+  `style.load` that had already fired, so it never drew. It now installs as soon as the style itself is loaded
+  (`getStyle()`), and still on every `style.load` after.
+
+## [0.8.3] — 2026-12-04
+
+### Fixed
+
+- **Disposing a MapLibre renderer removes every layer it added.** The label layer of the marks drawn under the
+  graphics was left on the map, so MapLibre refused to remove its source and `dispose()` threw: a page that
+  switched from MapLibre to another engine stopped with an error.
+
+## [0.8.2] — 2026-12-04
+
+### Fixed
+
+- **An area pattern or dot fill covers the whole area, and the whole view.** Past the 400 marks one area may
+  carry, the grid was cut short, so the top rows of a large area, or the top half of a view inside one at street
+  zoom, were left bare. The spacing is now widened a little at a time until every mark fits.
+
+## [0.8.1] — 2026-12-04
+
+### Fixed
+
+- **An area pattern's marks stay inside the outline.** A mark is placed only when the corners of its ink, not a
+  square at 0.7 of its box, are inside the area, no corner of the area reaches into it, and, where an outline is
+  drawn, it keeps a pixel clear of the outline's stroke. A symbol that fills its box (a triangle) and one written
+  as text no longer cross the edge or sit on a concave corner.
+- **Reading a glyph path takes time in step with its length.** The number pattern in the path reader had
+  two ways to read a run of digits, so a long run without a decimal point could make it backtrack; each
+  run now has one reading.
+
 ## [0.8.0] — 2026-12-03
 
 ### Changed

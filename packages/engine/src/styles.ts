@@ -376,6 +376,48 @@ function scanlines(ring: readonly P[]): (x: number, y: number) => boolean {
 }
 
 /**
+ * Whether a ring has a vertex strictly inside a box: a concave corner can reach into a mark between
+ * the corners its inside test probes. The vertices are sorted by x once, and each box looks only at
+ * those in its own columns.
+ */
+function vertexInBox(ring: readonly P[]): (x0: number, y0: number, x1: number, y1: number) => boolean {
+    const byX = ring.slice().sort((a, b) => a[0] - b[0]);
+    return (x0, y0, x1, y1) => {
+        let lo = 0;
+        let hi = byX.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (byX[mid][0] <= x0) lo = mid + 1;
+            else hi = mid;
+        }
+        for (let i = lo; i < byX.length && byX[i][0] < x1; i++) if (byX[i][1] > y0 && byX[i][1] < y1) return true;
+        return false;
+    };
+}
+
+/**
+ * The box a glyph's marks cover about the point they were stamped at: paths with half their
+ * stroke, and text as estimated. Strokes and text are sized in screen pixels, `res` map units each.
+ */
+function inkBounds(marks: readonly Paint[], res: number): [number, number, number, number] {
+    let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity];
+    const add = (x: number, y: number, rx: number, ry: number) => {
+        [x0, y0, x1, y1] = [Math.min(x0, x - rx), Math.min(y0, y - ry), Math.max(x1, x + rx), Math.max(y1, y + ry)];
+    };
+    for (const m of marks) {
+        const g = m.geometry;
+        if (g.type === 'Point') {
+            if (m.text) add(g.coordinates[0], g.coordinates[1], (estimateTextWidth(m.text.text, m.text.sizePx) / 2) * res, (estimateTextHeight(m.text.text, m.text.sizePx) / 2) * res);
+            continue;
+        }
+        const pad = m.stroke ? (m.stroke.widthPx / 2) * res : 0;
+        const pts = g.type === 'LineString' ? g.coordinates : (g as {coordinates: P[][]}).coordinates.flat();
+        for (const [x, y] of pts) add(x, y, pad, pad);
+    }
+    return x0 <= x1 ? [x0, y0, x1, y1] : [0, 0, 0, 0];
+}
+
+/**
  * Grid points inside a ring, `spacing` apart, offset every other row unless `aligned`. Each row
  * finds where it crosses the ring once, rather than testing every point against every edge.
  */
@@ -387,8 +429,20 @@ function gridInside(ring: readonly P[], spacing: number, aligned = false, view?:
     // corner, so it does not move as the view pans, and keeps its spacing when zoomed in.
     const [vx0, vy0, vx1, vy1] = view && view[2] - view[0] < WORLD_WIDTH ? [Math.max(x0, view[0] + worldShift(view, x0, x1)), Math.max(y0, view[1]), Math.min(x1, view[2] + worldShift(view, x0, x1)), Math.min(y1, view[3])] : [x0, y0, x1, y1];
     if (!(vx1 > vx0 && vy1 > vy0)) return [];
+    // Start from a spacing whose grid has at most twice the cap in the box, then widen it a little at
+    // a time while more than the cap falls inside: cutting the grid short instead would leave the top
+    // of the area bare, and widening in large steps would thin the marks far below the cap.
     let s = spacing;
     while (((vx1 - vx0) / s) * ((vy1 - vy0) / s) > MAX_PATTERN_MARKS * 2) s *= 1.5;
+    for (;;) {
+        const out = gridAt(ring, s, aligned, [x0, y0], [vx0, vy0, vx1, vy1]);
+        if (out) return out;
+        s *= 1.1;
+    }
+}
+
+/** {@link gridInside}'s points at spacing `s` in the box `v`, or null once more than the cap fall inside. */
+function gridAt(ring: readonly P[], s: number, aligned: boolean, [x0, y0]: P, [vx0, vy0, vx1, vy1]: ViewExtent): P[] | null {
     const out: P[] = [];
     let row = Math.max(0, Math.floor((vy0 - y0) / s - 0.5));
     for (let y = y0 + s / 2 + row * s; y < vy1; y += s, row++) {
@@ -396,8 +450,7 @@ function gridInside(ring: readonly P[], spacing: number, aligned = false, view?:
         const xs = crossingsAt(ring, y);
         const start = x0 + (row % 2 && !aligned ? s : s / 2);
         for (let x = start + Math.max(0, Math.floor((vx0 - start) / s)) * s; x < vx1; x += s) {
-            if (insideAt(xs, x)) out.push([x, y]);
-            if (out.length >= MAX_PATTERN_MARKS) return out;
+            if (insideAt(xs, x) && out.push([x, y]) > MAX_PATTERN_MARKS) return null;
         }
     }
     return out;
@@ -429,14 +482,22 @@ export function paintAreaStyle<C extends string>(style: AreaStyleDef<C>, ctx: St
     }
     if (style.pattern) {
         const glyph = style.pattern.glyph;
-        const extent = (glyph.box ?? 24) * GLYPH_PX * (glyph.scale ?? 1) * res * 0.5;
-        const d = extent * 0.7;
         const inside = scanlines(ring);
+        const corner = vertexInBox(ring);
         const stamp = glyphStamp(glyph, place);
+        // The ink the mark covers, not its box: a symbol can fill its box to the corners, or sit small in it.
+        // Where an outline is drawn, the mark also keeps a pixel clear of its stroke, not just its centre line.
+        const drawn = (style.outline === undefined ? {} : style.outline) && !filledByOperator;
+        const clear = drawn ? (((style.outline?.widthPx ?? ctx.lineWidth) / 2 + 1) * res) : 0;
+        const [bx0, by0, bx1, by1] = inkBounds(stamp([0, 0]), res);
+        const [ix0, iy0, ix1, iy1] = [bx0 - clear, by0 - clear, bx1 + clear, by1 + clear];
         for (const p of gridInside(ring, style.pattern.spacingPx * res, false, grown(ctx.extent, VIEW_MARGIN_PX * res))) {
-            // Only marks wholly inside, so a pattern never spills over the outline.
+            // Only marks wholly inside, so a pattern never spills over the outline: the corners of
+            // its ink inside, and no corner of the ring reaching in between them.
             const [x, y] = p;
-            if (!(inside(x - d, y - d) && inside(x + d, y - d) && inside(x + d, y + d) && inside(x - d, y + d))) continue;
+            const [x0, y0, x1, y1] = [x + ix0, y + iy0, x + ix1, y + iy1];
+            if (!(inside(x0, y0) && inside(x1, y0) && inside(x1, y1) && inside(x0, y1))) continue;
+            if (corner(x0, y0, x1, y1)) continue;
             for (const m of stamp(p)) paints.push(m);
         }
     }

@@ -14,6 +14,42 @@ the npm publish dates — when a version actually became installable.
 
 ## [Unreleased]
 
+## [0.8.4] — 2026-12-05
+
+Requires `@zaes/symbology-engine` 0.8.4.
+
+### Changed
+
+- **Pins `@zaes/symbology-engine` 0.8.4**, whose MapLibre renderer draws when made while the map's tiles are
+  still loading. The editor itself is unchanged.
+
+## [0.8.3] — 2026-12-04
+
+Requires `@zaes/symbology-engine` 0.8.3.
+
+### Changed
+
+- **Pins `@zaes/symbology-engine` 0.8.3**, whose MapLibre renderer disposes cleanly. The editor itself is
+  unchanged.
+
+## [0.8.2] — 2026-12-04
+
+Requires `@zaes/symbology-engine` 0.8.2.
+
+### Changed
+
+- **Pins `@zaes/symbology-engine` 0.8.2**, whose area patterns and dot fills cover the whole area and view. The
+  editor itself is unchanged.
+
+## [0.8.1] — 2026-12-04
+
+Requires `@zaes/symbology-engine` 0.8.1.
+
+### Changed
+
+- **Pins `@zaes/symbology-engine` 0.8.1**, whose area patterns keep their marks inside the outline. The editor
+  itself is unchanged.
+
 ## [0.8.0] — 2026-12-03
 
 ### Changed

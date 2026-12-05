@@ -17,10 +17,14 @@ function fakeMap() {
     const layoutChanges: string[] = [];
     let zoom = 10;
     let pitch = 0;
+    // As MapLibre has it: the style's own description first ('style.load'), then its tiles and images.
+    // isStyleLoaded() is true only once all have come; getStyle() as soon as the description has.
+    let style: 'none' | 'described' | 'complete' = 'complete';
     const map = {
         on: (e: string, f: (...a: unknown[]) => void) => handlers.set(e, [...(handlers.get(e) ?? []), f]),
         off: () => {},
-        isStyleLoaded: () => true,
+        isStyleLoaded: () => style === 'complete',
+        getStyle: () => (style === 'none' ? undefined : {version: 8, sources: {}, layers: []}),
         getZoom: () => zoom,
         getPitch: () => pitch,
         getLayoutProperty: (id: string, name: string) => layers.get(id)?.layout?.[name],
@@ -37,6 +41,13 @@ function fakeMap() {
             }),
         getLayer: (id: string) => layers.get(id),
         addLayer: (l: {id: string}) => layers.set(l.id, l),
+        removeLayer: (id: string) => layers.delete(id),
+        // As MapLibre does: a source still in use by a layer cannot go.
+        removeSource: (id: string) => {
+            const user = [...layers.values()].find((l) => l.source === id);
+            if (user) throw new Error(`Source "${id}" cannot be removed while layer "${user.id}" is using it.`);
+            sources.delete(id);
+        },
         hasImage: () => false,
         addImage: () => {},
         removeImage: () => {},
@@ -48,6 +59,7 @@ function fakeMap() {
     };
     return {
         map,
+        sources,
         sent,
         updated,
         layers,
@@ -55,6 +67,12 @@ function fakeMap() {
         pitchTo(p: number) {
             pitch = p;
             for (const f of handlers.get('pitch') ?? []) f();
+        },
+        styleIs(s: typeof style) {
+            style = s;
+        },
+        fire(e: string) {
+            for (const f of handlers.get(e) ?? []) f();
         },
         zoomTo(z: number) {
             zoom = z;
@@ -81,6 +99,40 @@ describe('the MapLibre renderer', () => {
         expect(point.layout?.['symbol-z-order']).toBe('source');
         expect(point.layout).not.toHaveProperty('symbol-sort-key');
         expect(layers.get('symbol-leader')!.source).toBe('symbol-points');
+    });
+
+    it('installs at once when the style is described and its tiles are still coming', () => {
+        // MapLibre's 'style.load' has fired by then, and isStyleLoaded() stays false until the tiles have come.
+        const {map, layers, styleIs} = fakeMap();
+        styleIs('described');
+        const collection = {list: () => [], get: () => undefined, subscribe: () => () => {}};
+        new SymbolMapLibre(map as never, collection, {paint: () => [], outline: () => []}, {pointImages: {pointOf: () => null}});
+        expect(layers.has('symbol-point')).toBe(true);
+    });
+
+    it('waits for the style when the map has none yet, and installs once', () => {
+        const {map, layers, styleIs, fire} = fakeMap();
+        styleIs('none');
+        const added: string[] = [];
+        const addLayer = map.addLayer;
+        map.addLayer = (l: {id: string}) => (added.push(l.id), addLayer(l));
+        const collection = {list: () => [], get: () => undefined, subscribe: () => () => {}};
+        new SymbolMapLibre(map as never, collection, {paint: () => [], outline: () => []}, {pointImages: {pointOf: () => null}});
+        expect(layers.size).toBe(0);
+        styleIs('described');
+        fire('style.load');
+        expect(layers.has('symbol-point')).toBe(true);
+        expect(added.filter((id) => id === 'symbol-point')).toHaveLength(1);
+    });
+
+    it('removes every layer it added, then its sources, when disposed', () => {
+        const {map, layers, sources} = fakeMap();
+        const collection = {list: () => [], get: () => undefined, subscribe: () => () => {}};
+        const renderer = new SymbolMapLibre(map as never, collection, {paint: () => [], outline: () => []}, {pointImages: {pointOf: () => null}});
+        expect(layers.has('symbol-under-label')).toBe(true);
+        expect(() => renderer.dispose()).not.toThrow();
+        expect([...layers.keys()]).toEqual([]);
+        expect([...sources.keys()]).toEqual([]);
     });
 
     it('aligns point images to the viewport untilted, so MapLibre draws them pixel for pixel, and to the map tilted', () => {
